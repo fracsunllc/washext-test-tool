@@ -55,6 +55,15 @@ header h1 {
   letter-spacing: 0.02em;
   white-space: nowrap;
 }
+.app-version {
+  background: var(--bg3);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  padding: 0.1rem 0.55rem;
+}
 .connection-bar {
   display: flex;
   align-items: center;
