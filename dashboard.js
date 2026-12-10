@@ -517,6 +517,7 @@ const ConfigConsole = (() => {
       span.textContent = raw;
     }
     console_el.appendChild(span);
+    while (console_el.childElementCount > 2000) console_el.removeChild(console_el.firstChild);
     console_el.scrollTop = console_el.scrollHeight;
   }
 

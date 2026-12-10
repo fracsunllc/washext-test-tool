@@ -13,6 +13,13 @@ const Serial = (() => {
   let autoReconnect = false;
   let reconnectTimer    = null;
   let reconnectAttempts = 0;
+  let sessionId  = 0;     // invalidates read loops from earlier connections
+  let readLoop   = null;
+  let lastRx     = 0;
+  let recovering = false;
+
+  const STALL_WARN_MS    = 30000;
+  const STALL_RECOVER_MS = 90000;
 
   // Each attempt: wait 2 s, then try open() for up to 3 s.
   const RECONNECT_DELAY_MS = 2000;
@@ -113,28 +120,42 @@ const Serial = (() => {
     if (onConnect) onConnect();
 
     writer = port.writable.getWriter();
-    reader = port.readable.getReader();
+    const mySession = ++sessionId;
+    lastRx = Date.now();
+    readLoop = _readLoop(mySession);
+  }
+
+  async function _readLoop(mySession) {
     const decoder = new TextDecoder();
     let lineBuffer = '';
-
-    (async () => {
-      try {
-        while (running) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          lineBuffer += decoder.decode(value, { stream: true });
-          const parts = lineBuffer.split(/\r?\n/);
-          lineBuffer = parts.pop();
-          for (const line of parts) {
-            if (onLine) onLine(line);
+    let ended = false;
+    try {
+      // Non-fatal errors (framing, overrun) leave port.readable set, so take a fresh reader and continue.
+      while (!ended && mySession === sessionId && port && port.readable) {
+        reader = port.readable.getReader();
+        try {
+          while (mySession === sessionId) {
+            const { value, done } = await reader.read();
+            if (done) { ended = true; break; }
+            lastRx = Date.now();
+            lineBuffer += decoder.decode(value, { stream: true });
+            const parts = lineBuffer.split(/\r?\n/);
+            lineBuffer = parts.pop();
+            for (const line of parts) {
+              try { if (onLine) onLine(line); } catch (e) { console.error('Line handler error:', e); }
+            }
           }
+        } catch (e) {
+          console.warn('Serial read error:', e);
+          await new Promise(r => setTimeout(r, 50));
+        } finally {
+          try { reader.releaseLock(); } catch (_) {}
+          reader = null;
         }
-      } catch (_) {
-        // NetworkError: device lost
-      } finally {
-        _handlePortDrop();
       }
-    })();
+    } finally {
+      if (mySession === sessionId) _handlePortDrop();
+    }
   }
 
   function _handlePortDrop() {
@@ -144,9 +165,7 @@ const Serial = (() => {
     connecting        = false;
     reconnectAttempts = 0;
 
-    try { reader.releaseLock(); } catch (_) {}
-    reader = null;
-    try { writer.releaseLock(); } catch (_) {}
+    try { if (writer) writer.releaseLock(); } catch (_) {}
     writer = null;
     // Do NOT call port.close()  device is gone, close() hangs.
 
@@ -166,13 +185,7 @@ const Serial = (() => {
   async function disconnect(userInitiated) {
     autoReconnect = false;
     clearTimeout(reconnectTimer);
-    running    = false;
-    connecting = false;
-    try { if (reader) reader.releaseLock(); } catch (_) {}
-    reader = null;
-    try { if (writer) writer.releaseLock(); } catch (_) {}
-    writer = null;
-    try { if (port) await port.close(); } catch (_) {}
+    await _teardown();
     port = null;
     setConnected(false);
     if (onDisconnect) onDisconnect();
@@ -188,6 +201,42 @@ const Serial = (() => {
   }
 
   async function sendLine(text) { await send(text + '\r\n'); }
+
+  const withTimeout = (p, ms) => Promise.race([p, new Promise(r => setTimeout(r, ms))]);
+
+  // Cancel the pending read before close(), otherwise the page keeps the port locked.
+  async function _teardown() {
+    sessionId++;
+    running    = false;
+    connecting = false;
+    try { if (reader) await withTimeout(reader.cancel(), 1500); } catch (_) {}
+    await withTimeout(readLoop, 1500);
+    try { if (writer) writer.releaseLock(); } catch (_) {}
+    writer = null;
+    try { if (port) await withTimeout(port.close(), 2000); } catch (_) {}
+  }
+
+  // Watchdog: the port can look open while no data arrives.
+  setInterval(async () => {
+    if (!running || recovering) return;
+    const idle = Date.now() - lastRx;
+    if (idle >= STALL_RECOVER_MS) {
+      recovering = true;
+      statusBadge.textContent = 'No data - resetting port';
+      statusBadge.className = 'status-badge reconnecting';
+      await _teardown();
+      setConnected(false);
+      if (onDisconnect) onDisconnect();
+      autoReconnect = true;
+      _scheduleReconnect();
+      recovering = false;
+    } else if (idle >= STALL_WARN_MS) {
+      statusBadge.textContent = 'Connected - no data ' + Math.round(idle / 1000) + 's';
+      statusBadge.className = 'status-badge reconnecting';
+    } else if (statusBadge.classList.contains('reconnecting')) {
+      setConnected(true);
+    }
+  }, 5000);
 
   function onLineReceived(cb) { onLine = cb; }
   function onConnected(cb)    { onConnect = cb; }
